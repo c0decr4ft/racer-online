@@ -3,6 +3,7 @@ import { verifyEvent, finalizeEvent, nip19 } from "nostr-tools";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
 import { payments, depositProofs, recordPayout, loadPayouts, savePayouts } from "./payments.mjs";
+import { beginLobbyBuyInRefund, listPendingLobbyRefunds } from "./hostLobbyTeardown.mjs";
 import { appendActivity, loadActivity, classifyActivityMsg, inferActivityKind, activityStats } from "./activityLog.mjs";
 import {
   buildBattleCubes,
@@ -2229,7 +2230,7 @@ async function removeClientFromRoom(room, client, ws) {
   pruneFireContact(room, client.id);
   console.log(`[leave] ${client.name}`);
 
-  if (refundPaidLobby && buyIn) {
+  if (refundPaidLobby && buyIn && beginLobbyBuyInRefund(buyIn)) {
     await refundLobbyBuyIn(room, client, ws, buyIn);
   }
 
@@ -2250,12 +2251,30 @@ async function removeClientFromRoom(room, client, ws) {
   } else if (hostLeft) {
     const reason = "The host left — room closed";
     if (room.isEvent && room.phase === "lobby") {
-      for (const other of [...room.clients.values()]) {
-        const paid = room.buyIns.get(other.id);
-        if (paid?.paidAt) {
-          await refundLobbyBuyIn(room, other, other.ws, paid).catch(() => {});
+      // Late LN/Cashu can markBuyInPaid during earlier refund awaits. Drain until
+      // a full wave finds nobody new — otherwise skipped unpaid guests strand sats.
+      room.hostLobbyClosing = true;
+      room.lobbyTeardownRefundTail = Promise.resolve();
+      const queuePendingLobbyRefunds = () => {
+        for (const { client: other, buyIn: paid } of listPendingLobbyRefunds(
+          room.clients.values(),
+          room.buyIns,
+          room.buyInSats,
+        )) {
+          if (!beginLobbyBuyInRefund(paid)) continue;
+          room.lobbyTeardownRefundTail = room.lobbyTeardownRefundTail.then(() =>
+            refundLobbyBuyIn(room, other, other.ws, paid).catch(() => {}),
+          );
         }
+      };
+      queuePendingLobbyRefunds();
+      for (let wave = 0; wave < 8; wave++) {
+        const snap = room.lobbyTeardownRefundTail;
+        await snap;
+        queuePendingLobbyRefunds();
+        if (room.lobbyTeardownRefundTail === snap) break;
       }
+      await room.lobbyTeardownRefundTail;
     }
     roomActivity(room, "room-closed", `room closed · host ${client.name} left`, {
       player: client.name,
@@ -2884,6 +2903,18 @@ function markBuyInPaid(room, clientId, netSats) {
   potLog(room, "info", `${client?.name || clientId} paid · net ${buyIn.netSats} sats`);
   if (client) broadcast(room, { t: "notice", text: `${client.name} paid the buy-in` });
   broadcast(room, lobbySnapshot(room));
+  // Host-leave teardown: pay landed after this seat was skipped in the refund
+  // pass — queue a refund onto the drain tail before rooms.delete.
+  if (
+    room.hostLobbyClosing &&
+    client &&
+    (buyIn.netSats ?? room.buyInSats) > 0 &&
+    beginLobbyBuyInRefund(buyIn)
+  ) {
+    room.lobbyTeardownRefundTail = (room.lobbyTeardownRefundTail || Promise.resolve()).then(() =>
+      refundLobbyBuyIn(room, client, client.ws, buyIn).catch(() => {}),
+    );
+  }
   return true;
 }
 
