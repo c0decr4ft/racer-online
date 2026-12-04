@@ -4111,7 +4111,11 @@ function handlePadMessage(ws, msg) {
   return true;
 }
 
-const wss = new WebSocketServer({ server: httpServer });
+// Parser-level cap must match the app check below. Without maxPayload, `ws`
+// defaults to 100 MiB and fully buffers each frame before "message" fires —
+// unauthenticated clients can OOM the shared process (paid Event rooms included).
+const WS_MAX_PAYLOAD = 16_384;
+const wss = new WebSocketServer({ server: httpServer, maxPayload: WS_MAX_PAYLOAD });
 
 wss.on("connection", (ws) => {
   // Disable Nagle: 30Hz pose frames are tiny — buffering them for ACKs clumps
@@ -4136,7 +4140,8 @@ wss.on("connection", (ws) => {
   ws.on("message", (data) => {
     try {
     // Hard cap: legit messages are ≤ a few KB (claimPot carries a token).
-    if (data.length > 16_384) {
+    // Defense in depth — maxPayload should already drop oversize frames.
+    if (data.length > WS_MAX_PAYLOAD) {
       send(ws, { t: "error", message: "message too large" });
       logRoomError("WS message too large", {
         kind: "ws-error",
@@ -4144,6 +4149,11 @@ wss.on("connection", (ws) => {
         player: client?.name,
         playerId: client?.id,
       });
+      try {
+        ws.close(1009, "message too large");
+      } catch {
+        /* ignore */
+      }
       return;
     }
     let msg;
