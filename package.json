@@ -19,7 +19,8 @@
     "test:lobby-invite-auth": "node scripts/verify-lobby-invite-auth.mjs",
     "test:sticky-finish-field-reset": "node scripts/verify-sticky-finish-field-reset.mjs",
     "test:create-account-reentry": "node scripts/verify-create-account-reentry.mjs",
-    "test:host-leave-late-pay": "node scripts/verify-host-leave-late-pay.mjs"
+    "test:host-leave-late-pay": "node scripts/verify-host-leave-late-pay.mjs",
+    "test:ws-max-payload": "node scripts/verify-ws-max-payload.mjs"
   },
   "devDependencies": {
     "@types/qrcode": "^1.5.6",
