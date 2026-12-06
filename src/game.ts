@@ -5251,12 +5251,20 @@ export class Game {
   private resolveRemoteCollisions() {
     const maxSep = 0.5;
     for (const remote of this.remotes.values()) {
+      const rx = remote.mesh.position.x;
+      const rz = remote.mesh.position.z;
+      const px = this.player.state.position.x;
+      const pz = this.player.state.position.z;
+      // Non-finite remote poses (e.g. pre-sanitize direct channel) must not
+      // run separation math — Math.hypot(NaN,…) never trips dist guards and
+      // writes NaN into the local car for the rest of the race.
+      if (![rx, rz, px, pz].every(Number.isFinite)) continue;
       if (this.track.heightAt) {
         const dy = Math.abs((this.player.state.position.y || 0) - (remote.mesh.position.y || 0));
         if (dy > 1.25) continue;
       }
-      const dx = remote.mesh.position.x - this.player.state.position.x;
-      const dz = remote.mesh.position.z - this.player.state.position.z;
+      const dx = rx - px;
+      const dz = rz - pz;
       const dist = Math.hypot(dx, dz);
       const min = (remote.kind === "bike" ? 1.1 : 1.7) + this.vehicleRadius(this.player);
       if (dist >= min || dist < 0.001) continue;
