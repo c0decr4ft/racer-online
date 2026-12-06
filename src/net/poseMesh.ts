@@ -256,12 +256,20 @@ function decodeDirectPose(buf: ArrayBuffer): DirectPose | null {
   while (end < 10 && bytes[end] !== 0) end++;
   const id = String.fromCharCode(...bytes.subarray(2, end));
   if (!id) return null;
+  // Direct WebRTC poses never hit the server's +msg.x||0 / finite clamps.
+  // Reject IEEE NaN/Infinity here so a peer cannot poison local collisions
+  // (NaN x/z) or hang wrapPi (Infinity heading) on the victim's game loop.
+  const x = view.getFloat32(10, true);
+  const z = view.getFloat32(14, true);
+  const h = view.getFloat32(18, true);
+  const s = view.getFloat32(22, true);
+  if (![x, z, h, s].every(Number.isFinite)) return null;
   return {
     id,
-    x: view.getFloat32(10, true),
-    z: view.getFloat32(14, true),
-    h: view.getFloat32(18, true),
-    s: view.getFloat32(22, true),
+    x,
+    z,
+    h,
+    s,
     g: String.fromCharCode(bytes[26] || 49),
     lap: bytes[27] || 1,
   };
