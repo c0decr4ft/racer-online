@@ -228,6 +228,10 @@ function ensureAmberWait() {
   }
   wait
     .then((session) => {
+      // Drop the cancel handle WITHOUT calling it — cancel closes the live
+      // NostrConnectSigner that just became session.signer. Leaving it armed
+      // also made ensureAmberWait() no-op after LOG OUT, soft-locking Amber re-login.
+      connectCancel = null;
       connectResume = null;
       document.removeEventListener("visibilitychange", onAmberVisible);
       onLoginSuccess(session);
