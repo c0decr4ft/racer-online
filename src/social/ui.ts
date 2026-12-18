@@ -20,7 +20,7 @@ import {
   upsertOutgoingRequest,
   type Friend,
 } from "./friends";
-import { searchPlayers, registerPlayer, type DirectoryPlayer } from "./directory";
+import { looksLikeNostrSecret, searchPlayers, registerPlayer, type DirectoryPlayer } from "./directory";
 import {
   friendRequestName,
   sendDm,
@@ -535,6 +535,10 @@ async function runSearch(query: string): Promise<void> {
     void showBrowsePlayers();
     return;
   }
+  if (looksLikeNostrSecret(q)) {
+    renderFindPlayers([], new Set(), "Don't paste a secret key here");
+    return;
+  }
   const seq = ++searchSeq;
   if (status) status.textContent = "Searching…";
   const result = await searchPlayers(q);
@@ -542,6 +546,10 @@ async function runSearch(query: string): Promise<void> {
   const session = getSession();
   const players = result.players.filter((p) => p.pubkey !== session?.pubkey.toLowerCase());
   const onlineSet = new Set(result.online.map((p) => p.pubkey));
+  if (result.source === "secret") {
+    renderFindPlayers([], onlineSet, "Don't paste a secret key here");
+    return;
+  }
   if (result.source === "empty") {
     renderFindPlayers([], onlineSet, "Search unavailable — is the game server online?");
     return;
