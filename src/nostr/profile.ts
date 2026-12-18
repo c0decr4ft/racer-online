@@ -114,6 +114,15 @@ type ProfileSearchHit = { pubkey: string; name: string; lastSeen: number };
 export function searchProfilesByName(query: string, timeoutMs = 4500): Promise<ProfileSearchHit[]> {
   const q = query.trim().toLowerCase();
   if (q.length < 2) return Promise.resolve([]);
+  // Never put an nsec / bunker token in a NIP-50 `search` filter — relays see it.
+  if (
+    q.startsWith("nsec1") ||
+    q.startsWith("nbunksec1") ||
+    q.startsWith("bunker://") ||
+    /(?:^|[^a-z0-9])nsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}/.test(q)
+  ) {
+    return Promise.resolve([]);
+  }
   const relays = ["wss://relay.nostr.band", "wss://relay.damus.io", ...DEFAULT_RELAYS];
   return new Promise((resolve) => {
     const found = new Map<string, ProfileSearchHit>();

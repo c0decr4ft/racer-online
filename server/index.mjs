@@ -1734,6 +1734,16 @@ function listOnlinePlayers(now = Date.now()) {
   return [...byPk.values()].sort((a, b) => a.name.localeCompare(b.name) || a.pubkey.localeCompare(b.pubkey));
 }
 
+function looksLikeNostrSecret(query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return false;
+  if (q.startsWith("bunker://")) return true;
+  return (
+    /(?:^|[^a-z0-9])nsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}/i.test(q) ||
+    /(?:^|[^a-z0-9])nbunksec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}/i.test(q)
+  );
+}
+
 function queryToPubkeyHint(query) {
   const q = String(query ?? "").trim();
   if (!q) return "";
@@ -3482,11 +3492,12 @@ const httpServer = createServer(async (req, res) => {
     ensurePlayersSeeded();
     playersDir = prunePlayers(playersDir);
     const q = url.searchParams.get("q") || "";
+    const blocked = looksLikeNostrSecret(q);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
         ok: true,
-        players: searchPlayers(q),
+        players: blocked ? [] : searchPlayers(q),
         online: listOnlinePlayers(),
         source: "server",
       }),

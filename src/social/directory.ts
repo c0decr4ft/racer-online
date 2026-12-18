@@ -21,8 +21,22 @@ export type OnlinePlayer = {
 export type DirectoryResult = {
   players: DirectoryPlayer[];
   online: OnlinePlayer[];
-  source: "server" | "empty";
+  source: "server" | "empty" | "secret";
 };
+
+/**
+ * True when the Find box looks like a Nostr secret (nsec / nbunksec / bunker URI).
+ * npub search stays allowed. After COPY KEY the clipboard is an nsec; the Find
+ * input is maxlength 64 (a full nsec is 63 chars) and auto-searches on input.
+ */
+export function looksLikeNostrSecret(query: string): boolean {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return false;
+  if (q.startsWith("bunker://")) return true;
+  // bech32 HRP + 1 + data; nsec is 63 chars so it fits Find's maxlength=64.
+  return /(?:^|[^a-z0-9])nsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}/i.test(q)
+    || /(?:^|[^a-z0-9])nbunksec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}/i.test(q);
+}
 
 function normalizePubkey(raw: unknown): string {
   const hex = String(raw ?? "")
@@ -232,6 +246,9 @@ function friendsMatching(query: string): DirectoryPlayer[] {
 
 export async function searchPlayers(query = ""): Promise<DirectoryResult> {
   const q = query.trim().slice(0, 64);
+  if (looksLikeNostrSecret(q)) {
+    return { players: [], online: [], source: "secret" };
+  }
   const playersUrl = apiUrl(`/players?q=${encodeURIComponent(q)}`);
   const browseUrl = q ? apiUrl("/players") : null;
   if (!playersUrl) {
