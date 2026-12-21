@@ -779,6 +779,31 @@ async function cashuReceiveToken({ amountSats, token }) {
 }
 
 /**
+ * True when every proof in a NUT-18 POST body is already SPENT at our mint.
+ * Lets `/api/ecash/pay` ACK true wallet retries after our swap without ACKing a
+ * dual-pay that still holds unspent secrets (HTTP 200 would burn them).
+ */
+async function cashuArePostedProofsSpent(raw) {
+  const payload = raw?.payload && typeof raw.payload === "object" ? raw.payload : raw;
+  const tokenStr = typeof payload?.token === "string" ? payload.token.trim() : "";
+  let proofs = payloadProofs(payload);
+  let mint = canonicalizeMint(payloadMint(payload)) || CASHU_MINT_URL;
+  if (tokenStr) {
+    const wallet = await getWallet();
+    const decoded = await wallet.decodeToken(tokenStr);
+    proofs = decoded.proofs || [];
+    mint = canonicalizeMint(decoded.mint) || mint;
+  }
+  if (!Array.isArray(proofs) || proofs.length === 0) return false;
+  if (!sameMint(mint, CASHU_MINT_URL)) return false;
+  const wallet = await getWallet();
+  await wallet.loadMint();
+  const states = await wallet.checkProofsStates(proofs);
+  if (!Array.isArray(states) || states.length !== proofs.length) return false;
+  return states.every((s) => String(s?.state || "") === "SPENT");
+}
+
+/**
  * Pay out sats as a fresh cashuA token string from a proof store.
  * With `includeFees`, the token carries the mint's input fee on top, so the
  * receiver redeems the EXACT amount (fee paid by the sending wallet).
@@ -898,6 +923,8 @@ export const payments = {
   settleIfPaid: PAYMENTS_MOCK ? mockSettleIfPaid : cashuSettleIfPaid,
   receivePayload: PAYMENTS_MOCK ? null : cashuReceivePayload,
   alreadyReceived,
+  /** NUT-07: true when posted proofs are all SPENT (idempotent retry probe). */
+  arePostedProofsSpent: PAYMENTS_MOCK ? async () => false : cashuArePostedProofsSpent,
   receiveToken: PAYMENTS_MOCK ? async () => [] : cashuReceiveToken,
   sendToken: PAYMENTS_MOCK ? mockSendToken : cashuSendToken,
   /** Split from the pot and immediately swap into the tip wallet. */
