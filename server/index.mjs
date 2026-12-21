@@ -11,6 +11,7 @@ import {
   BATTLE_PICKUP_RADIUS,
   BATTLE_PICKUP_POSE_SLACK,
 } from "../shared/battleCubes.mjs";
+import { planPaidSeatEcashResponse, payloadHasCashuBody } from "./ecashPayIdempotency.mjs";
 import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync, copyFileSync } from "node:fs";
 import { dirname, join, extname, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3233,12 +3234,38 @@ const httpServer = createServer(async (req, res) => {
         return;
       }
       const buyIn = found.room.buyIns.get(found.clientId);
-      // Idempotent: a timeout after a successful mint-swap looks like a failure
-      // in the wallet, which then retries. 409 made that retry look like a
-      // second error even though the sats were already in the pot.
+      // Seat already paid (Lightning settle, paste, or a prior NUT-18 swap).
+      // Empty retries can stay 200. Bodies with Cashu material must only ACK
+      // when those proofs are already SPENT — otherwise wallets treat HTTP 200
+      // as final and drop unspent secrets that never entered the pot.
       if (buyIn.paidAt) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        const hasCashuBody = payloadHasCashuBody(payload);
+        let proofsSpent = false;
+        if (hasCashuBody && typeof payments.arePostedProofsSpent === "function") {
+          try {
+            proofsSpent = await payments.arePostedProofsSpent(payload);
+          } catch (err) {
+            potLog(
+              found.room,
+              "warn",
+              `paid-seat ecash spend-check failed: ${String(err?.message || err).slice(0, 120)}`,
+            );
+            proofsSpent = false;
+          }
+        }
+        const plan = planPaidSeatEcashResponse({ hasCashuBody, proofsSpent });
+        if (plan.ack) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        potLog(
+          found.room,
+          "warn",
+          `rejected dual-pay Cashu POST after seat paid · ${found.clientId} (unspent proofs)`,
+        );
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "buy-in already paid" }));
         return;
       }
       const fresh = await payments.receivePayload({
