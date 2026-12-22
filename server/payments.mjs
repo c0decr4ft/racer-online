@@ -21,6 +21,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { appendActivity } from "./activityLog.mjs";
+import {
+  alreadyPaidBuyInError,
+  payloadHasCashuBody,
+  planPaidSeatEcashResponse,
+} from "./ecashPayIdempotency.mjs";
 
 /** Mock is opt-in (tests/dev): RACER_PAYMENTS_MOCK=1. Everyone else gets real sats. */
 export const PAYMENTS_MOCK = process.env.RACER_PAYMENTS_MOCK === "1";
@@ -706,6 +711,31 @@ async function cashuReceivePayload({ paymentHash, amountSats, payload: raw, potI
   return withReceiveLock(paymentHash, () => cashuReceivePayloadLocked({ paymentHash, amountSats, payload: raw, potId }));
 }
 
+/**
+ * When Lightning/paste already wrote `receivedIds` for this hash, only treat a
+ * Cashu POST as an idempotent retry if the body is empty or its proofs are
+ * already SPENT. Returning [] (success) for unspent proofs makes wallets ACK
+ * and drop secrets that never entered the pot.
+ */
+async function assertIdempotentAlreadyReceived(raw, paymentHash) {
+  const hasCashuBody = payloadHasCashuBody(raw);
+  let proofsSpent = false;
+  if (hasCashuBody) {
+    try {
+      proofsSpent = await cashuArePostedProofsSpent(raw);
+    } catch (err) {
+      console.warn(
+        `[cashu] already-received spend-check failed for ${paymentHash}:`,
+        err?.message || err,
+      );
+      proofsSpent = false;
+    }
+  }
+  const plan = planPaidSeatEcashResponse({ hasCashuBody, proofsSpent });
+  if (!plan.ack) throw alreadyPaidBuyInError();
+  console.log(`[cashu] buy-in ${paymentHash} already in pot — idempotent replay`);
+}
+
 async function cashuReceivePayloadLocked({ paymentHash, amountSats, payload: raw, potId }) {
   const payload = raw?.payload && typeof raw.payload === "object" ? raw.payload : raw;
   const payId = String(payload.id || payload.paymentId || raw.id || "");
@@ -713,7 +743,7 @@ async function cashuReceivePayloadLocked({ paymentHash, amountSats, payload: raw
     throw new Error("payment id mismatch");
   }
   if (alreadyReceived(paymentHash, potId)) {
-    console.log(`[cashu] buy-in ${paymentHash} already in pot — idempotent replay`);
+    await assertIdempotentAlreadyReceived(raw, paymentHash);
     return [];
   }
   const tokenStr = typeof payload.token === "string" ? payload.token.trim() : "";
@@ -734,7 +764,7 @@ async function cashuReceivePayloadLocked({ paymentHash, amountSats, payload: raw
         })();
   } catch (err) {
     if (alreadyReceived(paymentHash, potId)) {
-      console.log(`[cashu] buy-in ${paymentHash} landed while receive errored — treating as paid`);
+      await assertIdempotentAlreadyReceived(raw, paymentHash);
       return [];
     }
     if (isSpentError(err)) {
@@ -776,6 +806,31 @@ async function cashuReceiveToken({ amountSats, token }) {
   const gross = decoded.proofs.reduce((a, p) => a + BigInt(p.amount), 0n);
   if (gross < BigInt(amountSats)) throw new Error(`token too small (${gross} < ${amountSats} sats)`);
   return receiveProofsFromMint(mint, decoded.proofs);
+}
+
+/**
+ * True when every proof in a NUT-18 POST body is already SPENT at our mint.
+ * Lets `/api/ecash/pay` ACK true wallet retries after our swap without ACKing a
+ * dual-pay that still holds unspent secrets (HTTP 200 would burn them).
+ */
+async function cashuArePostedProofsSpent(raw) {
+  const payload = raw?.payload && typeof raw.payload === "object" ? raw.payload : raw;
+  const tokenStr = typeof payload?.token === "string" ? payload.token.trim() : "";
+  let proofs = payloadProofs(payload);
+  let mint = canonicalizeMint(payloadMint(payload)) || CASHU_MINT_URL;
+  if (tokenStr) {
+    const wallet = await getWallet();
+    const decoded = await wallet.decodeToken(tokenStr);
+    proofs = decoded.proofs || [];
+    mint = canonicalizeMint(decoded.mint) || mint;
+  }
+  if (!Array.isArray(proofs) || proofs.length === 0) return false;
+  if (!sameMint(mint, CASHU_MINT_URL)) return false;
+  const wallet = await getWallet();
+  await wallet.loadMint();
+  const states = await wallet.checkProofsStates(proofs);
+  if (!Array.isArray(states) || states.length !== proofs.length) return false;
+  return states.every((s) => String(s?.state || "") === "SPENT");
 }
 
 /**
@@ -898,6 +953,7 @@ export const payments = {
   settleIfPaid: PAYMENTS_MOCK ? mockSettleIfPaid : cashuSettleIfPaid,
   receivePayload: PAYMENTS_MOCK ? null : cashuReceivePayload,
   alreadyReceived,
+  arePostedProofsSpent: PAYMENTS_MOCK ? async () => false : cashuArePostedProofsSpent,
   receiveToken: PAYMENTS_MOCK ? async () => [] : cashuReceiveToken,
   sendToken: PAYMENTS_MOCK ? mockSendToken : cashuSendToken,
   /** Split from the pot and immediately swap into the tip wallet. */
