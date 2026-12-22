@@ -3,6 +3,11 @@ import { verifyEvent, finalizeEvent, nip19 } from "nostr-tools";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
 import { payments, depositProofs, recordPayout, loadPayouts, savePayouts } from "./payments.mjs";
+import {
+  isAlreadyPaidBuyInError,
+  payloadHasCashuBody,
+  planPaidSeatEcashResponse,
+} from "./ecashPayIdempotency.mjs";
 import { beginLobbyBuyInRefund, listPendingLobbyRefunds } from "./hostLobbyTeardown.mjs";
 import { appendActivity, loadActivity, classifyActivityMsg, inferActivityKind, activityStats } from "./activityLog.mjs";
 import {
@@ -3220,10 +3225,11 @@ const httpServer = createServer(async (req, res) => {
       return;
     }
     let found = null;
+    let payload = null;
     try {
       if (payments.mock) throw new Error("mock mode");
       const raw = JSON.parse(body || "{}");
-      const payload = raw?.payload && typeof raw.payload === "object" ? raw.payload : raw;
+      payload = raw?.payload && typeof raw.payload === "object" ? raw.payload : raw;
       found = findBuyInByHash(
         String(payload.id || raw.id || payload.paymentId || raw.payment_id || payload.i || ""),
       );
@@ -3254,11 +3260,51 @@ const httpServer = createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
     } catch (err) {
+      // Lightning/paste already funded this hash while paidAt is still 0, or a
+      // prior NUT-18 swap set receivedIds. Never HTTP 200 ACK a body that still
+      // holds unspent Cashu proofs — wallets drop those secrets on response.ok.
+      if (isAlreadyPaidBuyInError(err)) {
+        if (found?.room) {
+          potLog(
+            found.room,
+            "warn",
+            `rejected dual-pay Cashu POST after hash funded · ${found.clientId} (unspent proofs)`,
+          );
+        }
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "buy-in already paid" }));
+        return;
+      }
       const buyIn = found?.clientId ? found.room.buyIns.get(found.clientId) : null;
       if (found?.room && buyIn && payments.alreadyReceived?.(buyIn.paymentHash, found.room.potId)) {
-        markBuyInPaid(found.room, found.clientId, found.room.buyInSats);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        const hasCashuBody = payloadHasCashuBody(payload);
+        let proofsSpent = false;
+        if (hasCashuBody && typeof payments.arePostedProofsSpent === "function") {
+          try {
+            proofsSpent = await payments.arePostedProofsSpent(payload);
+          } catch (probeErr) {
+            potLog(
+              found.room,
+              "warn",
+              `already-received ecash spend-check failed: ${String(probeErr?.message || probeErr).slice(0, 120)}`,
+            );
+            proofsSpent = false;
+          }
+        }
+        const plan = planPaidSeatEcashResponse({ hasCashuBody, proofsSpent });
+        if (plan.ack) {
+          markBuyInPaid(found.room, found.clientId, found.room.buyInSats);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        potLog(
+          found.room,
+          "warn",
+          `rejected dual-pay Cashu POST after hash funded · ${found.clientId} (unspent proofs)`,
+        );
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "buy-in already paid" }));
         return;
       }
       if (found?.room) {
