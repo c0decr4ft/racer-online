@@ -93,6 +93,45 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   ]);
 }
 
+/**
+ * NIP-46 nostrconnect:// must require the URI `secret` echo.
+ *
+ * applesauce-signers <7 accepts a bare `{result:"ack"}` while `remote` is unset
+ * (GHSA-5wwx-wf9g-8c69 class). Anyone who sees the client's ephemeral pubkey on a
+ * public relay REQ can pin themselves as the remote signer before Amber answers.
+ * Match applesauce 7+: reject anything that is not an exact secret echo.
+ */
+export function hardenNostrConnectSecretEcho(signer: NostrConnectSigner): void {
+  const expected = signer.connectSecret;
+  if (!expected) return;
+  const original = signer.handleEvent.bind(signer);
+  signer.handleEvent = async (event) => {
+    if (signer.remote) return original(event);
+    try {
+      const local = signer.signer as {
+        nip44?: { decrypt(pubkey: string, content: string): Promise<string> };
+        nip04?: { decrypt(pubkey: string, content: string): Promise<string> };
+      };
+      let responseStr: string | undefined;
+      try {
+        responseStr = await local.nip44?.decrypt(event.pubkey, event.content);
+      } catch {
+        try {
+          responseStr = await local.nip04?.decrypt(event.pubkey, event.content);
+        } catch {
+          return;
+        }
+      }
+      if (!responseStr) return;
+      const response = JSON.parse(responseStr) as { result?: unknown; error?: unknown };
+      if (response.error || response.result !== expected) return;
+    } catch {
+      return;
+    }
+    return original(event);
+  };
+}
+
 /** NIP-07 — sign in with a browser extension (Alby, nos2x, …). */
 export async function loginWithExtension(): Promise<NostrSession> {
   const signer = new ExtensionSigner();
@@ -158,6 +197,7 @@ export function startConnectLogin(): {
       openSignerAuth(url);
     },
   });
+  hardenNostrConnectSecretEcho(signer);
   const uri = signer.getNostrConnectURI({
     name: "Sats Racer",
     url: location.origin,
