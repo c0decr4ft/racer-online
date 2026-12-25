@@ -22,6 +22,8 @@ export type SendGameInvitesInput = {
   password: string;
   trackId?: string;
   fromName?: string;
+  /** True when the host created an Event Mode (buy-in) room. */
+  eventMode?: boolean;
   /** Explicit friend pubkeys to invite — never defaults to everyone. */
   friendPubkeys: string[];
 };
@@ -33,6 +35,8 @@ export type LobbyInviteRow = {
   room: string;
   password: string;
   trackId?: string;
+  /** True when the invite is for an Event Mode room. */
+  event?: boolean;
   at: number;
 };
 
@@ -197,6 +201,9 @@ export async function sendGameInvites(input: SendGameInvitesInput): Promise<{
       room,
       password,
       trackId: input.trackId,
+      // Stamp Event Mode so JOIN opens the matching entry (server rejects mismatches).
+      // Separate from `event` below, which is the signed Nostr auth object.
+      eventMode: !!input.eventMode,
       // Server accepts only this array — no "all friends" path.
       to: targets,
       friendPubkeys: targets,
@@ -289,6 +296,8 @@ function parseInviteRows(data: unknown): LobbyInviteRow[] {
       room,
       password: String(r.password || "").slice(0, 32),
       trackId: typeof r.trackId === "string" ? r.trackId : undefined,
+      event:
+        r.event === true || r.event === 1 || r.event === "1" || r.event === "true",
       at: typeof r.at === "number" && Number.isFinite(r.at) ? Math.round(r.at) : Date.now(),
     });
   }

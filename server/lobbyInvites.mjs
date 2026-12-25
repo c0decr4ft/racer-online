@@ -87,6 +87,8 @@ export function normalizeLobbyInvites(data) {
       room,
       password: String(row.password || "").slice(0, 32),
       trackId: typeof row.trackId === "string" ? row.trackId.slice(0, 40) : "",
+      // Event Mode rooms reject casual Multiplayer joins — must travel with the invite.
+      event: row.event === true || row.event === 1 || row.event === "1" || row.event === "true",
       at,
     });
   }
@@ -140,6 +142,7 @@ export function lobbyInvitesForPubkey(store, pubkey) {
       room: r.room,
       password: r.password,
       trackId: r.trackId,
+      event: r.event === true,
       at: r.at,
     }));
 }
