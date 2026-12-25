@@ -56,7 +56,7 @@ import { getSession, onSessionChange } from "./nostr/session";
 import { ensureNostrLogin, getCurrentProfile } from "./nostr/ui";
 import { fetchProfile, shortNpub } from "./nostr/profile";
 import { listFriends } from "./social/friends";
-import { sendGameInvites } from "./social/organize";
+import { ackLobbyInvite, sendGameInvites } from "./social/organize";
 import { refreshFriendDisplayNames } from "./social/ui";
 import {
   fetchDevPubkey,
@@ -318,6 +318,8 @@ export class Game {
   private inLobby = false;
   /** True after create/join until welcome, leave, or cancel — blocks late welcomes. */
   private expectingLobby = false;
+  /** Ack this server lobby-invite id only after a successful join welcome. */
+  private pendingLobbyInviteAck: { id: string; pubkey: string } | null = null;
   /** Waiting for DEV spectate welcome after clicking a live-feed name. */
   private expectingSpectate = false;
   /** Attached as DEV spectator — chase-cam only, no local car. */
@@ -698,7 +700,11 @@ export class Game {
         }
       },
       onError: (message) => {
-        if (this.expectingLobby && !this.inLobby) this.expectingLobby = false;
+        if (this.expectingLobby && !this.inLobby) {
+          this.expectingLobby = false;
+          // Failed join — keep the durable invite so the password can be retried.
+          this.pendingLobbyInviteAck = null;
+        }
         if (this.expectingSpectate) {
           this.expectingSpectate = false;
           this.preferredSpectateTargetId = null;
@@ -718,9 +724,10 @@ export class Game {
         if (
           this.expectingLobby &&
           !this.inLobby &&
-          /fail|Disconnect|error|already|full|wrong|not found/i.test(text)
+          /fail|Disconnect|error|already|full|wrong|not found|event room|not an event/i.test(text)
         ) {
           this.expectingLobby = false;
+          this.pendingLobbyInviteAck = null;
         }
         if (
           this.expectingSpectate &&
@@ -1329,11 +1336,20 @@ export class Game {
    * Deep-link / organize invite: open multiplayer join with room+pass filled and
    * auto-attempt join after Nostr identity is ready.
    */
-  joinFromInvite(opts: { room: string; password?: string; eventMode?: boolean }): void {
+  joinFromInvite(opts: {
+    room: string;
+    password?: string;
+    eventMode?: boolean;
+    inviteId?: string;
+  }): void {
     void this.unlockAndMaybeMenuMusic()
       .then(() => ensureNostrLogin("Sign in with Nostr to join the race room"))
       .then(async (session) => {
         if (!session) return;
+        this.pendingLobbyInviteAck =
+          opts.inviteId && /^[\w.-]{1,80}$/.test(opts.inviteId)
+            ? { id: opts.inviteId, pubkey: session.pubkey }
+            : null;
         this.openMultiplayer(!!opts.eventMode);
         this.showMpView("join");
         const room = this.sanitizeRoomName(opts.room);
@@ -1633,6 +1649,7 @@ export class Game {
           password,
           trackId: this.mpCreateTrackId,
           fromName: name,
+          eventMode: this.eventMode,
           friendPubkeys: inviteTargets,
         });
         if (result.sent > 0) {
@@ -3465,12 +3482,19 @@ export class Game {
 
     // User hit Back/Leave before the server replied — drop the late welcome.
     if (!this.expectingLobby) {
+      this.pendingLobbyInviteAck = null;
       this.net.disconnect();
       return;
     }
     this.expectingLobby = false;
     this.online = true;
     this.inLobby = true;
+    // Joined successfully — clear the durable invite so it won't re-fire.
+    if (this.pendingLobbyInviteAck) {
+      const ack = this.pendingLobbyInviteAck;
+      this.pendingLobbyInviteAck = null;
+      void ackLobbyInvite(ack.pubkey, ack.id);
+    }
     this.lobbyPlayers = [...info.players];
     // Room kind is host-locked — personal garage paint/name still apply.
     const kind: VehicleKind = info.kind === "bike" || info.you.kind === "bike" ? "bike" : "car";

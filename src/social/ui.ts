@@ -40,7 +40,6 @@ import {
 import {
   armAllSchedules,
   buildInviteJoinUrl,
-  ackLobbyInvite,
   fetchLobbyInvites,
   registerLobbyInbox,
   onInviteJoin,
@@ -56,7 +55,13 @@ import {
 import { lobbyInviteDeliveryMode } from "./lobbyInviteDelivery";
 
 export type SocialHubCallbacks = {
-  onJoinInvite: (invite: { room: string; password: string; eventMode?: boolean }) => void;
+  onJoinInvite: (invite: {
+    room: string;
+    password: string;
+    eventMode?: boolean;
+    /** Server lobby-invite id — ack only after a successful join. */
+    inviteId?: string;
+  }) => void;
   /** Host creates this room and enters the lobby after invites are sent. */
   onHostLobby: (invite: { room: string; password: string }) => void;
   showToast: (text: string) => void;
@@ -268,8 +273,15 @@ function presentLobbyInviteBanner(inv: LobbyInviteRow, who: string): void {
   join.textContent = "JOIN";
   join.addEventListener("click", () => {
     hideLobbyInviteBanner();
-    void ackLobbyInvite(session.pubkey, inv.id);
-    callbacks?.onJoinInvite({ room: inv.room, password: inv.password });
+    // Do NOT ack yet — Event Mode invites used to open casual Multiplayer, fail
+    // join, then wipe the durable password when the user switched to Event Mode.
+    // Ack after welcome so a failed join can still retry with the same invite.
+    callbacks?.onJoinInvite({
+      room: inv.room,
+      password: inv.password,
+      eventMode: !!inv.event,
+      inviteId: inv.id,
+    });
   });
   const dismiss = document.createElement("button");
   dismiss.type = "button";
@@ -853,6 +865,7 @@ function renderChatMessages(): void {
       callbacks?.onJoinInvite({
         room: msg.invite.room,
         password: msg.invite.password,
+        eventMode: !!(msg.invite as { eventMode?: boolean }).eventMode,
       });
     };
   });

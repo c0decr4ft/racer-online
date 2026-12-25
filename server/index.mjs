@@ -3642,6 +3642,17 @@ const httpServer = createServer(async (req, res) => {
         .slice(0, 24);
       const password = String(data.password || "").slice(0, 32);
       const trackId = typeof data.trackId === "string" ? data.trackId.slice(0, 40) : "";
+      // Event Mode create+invite must stamp so JOIN opens Event Mode (not casual MP).
+      // Do NOT reuse `data.event` — that field is the signed Nostr auth event.
+      const isEventRoom =
+        data.eventMode === true ||
+        data.eventMode === 1 ||
+        data.eventMode === "1" ||
+        data.eventMode === "true" ||
+        data.isEvent === true ||
+        data.isEvent === 1 ||
+        data.isEvent === "1" ||
+        data.isEvent === "true";
       const rawTargets = Array.isArray(data.to)
         ? data.to
         : Array.isArray(data.friendPubkeys)
@@ -3662,7 +3673,7 @@ const httpServer = createServer(async (req, res) => {
         lobbyInvitesStore.invites = lobbyInvitesStore.invites.filter(
           (r) => !(r.from === from && r.to === to && r.room === room),
         );
-        const row = { id, from, to, fromName, room, password, trackId, at: now };
+        const row = { id, from, to, fromName, room, password, trackId, event: isEventRoom, at: now };
         lobbyInvitesStore.invites.push(row);
         created.push({ id, to });
       }
