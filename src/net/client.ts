@@ -144,6 +144,10 @@ export class RemotePlayer {
 
   push(pose: PlayerPose, at = performance.now()) {
     this.applyMeta(pose);
+    // Burning wrecks stay put. Direct WebRTC poses bypass the server's wreck
+    // freeze; accepting them would let a wrecked peer chase living cars and
+    // ignite the field via client fire-spread.
+    if (this.wrecked) return;
     // Measure arrival jitter for the adaptive render delay (push ≈ receipt time)
     const now = performance.now();
     if (this.lastArrivalAt > 0) {

@@ -3581,6 +3581,18 @@ export class Game {
     if (this.gridHeld) return;
     if (p.id === this.net.id) return;
     p.kind = this.net.kind === "bike" ? "bike" : "car";
+    // Server freezes wrecked WS poses, but DC poses never hit the server.
+    // Once a peer is burning, ignore further direct moves (fire-spread uses mesh).
+    if (p.wrecked || this.wreckedIds.has(p.id)) {
+      this.wreckedIds.add(p.id);
+      const remote = this.remotes.get(p.id);
+      if (remote) remote.setOnFire();
+      else {
+        this.spawnRemote(p);
+        this.remotes.get(p.id)?.setOnFire();
+      }
+      return;
+    }
     const remote = this.remotes.get(p.id);
     if (remote) remote.push(p, at);
     else {
@@ -4465,15 +4477,17 @@ export class Game {
           } else if (this.online) {
             // Solo lobby: skip 30Hz pose spam — nobody is interpolating you.
             if (this.remotes.size > 0) {
-              this.net.maybeSendPose(dt, {
-                x: this.player.state.position.x,
-                z: this.player.state.position.z,
-                h: this.player.state.heading,
-                s: this.onlineWrecked ? 0 : this.player.state.speed,
-                g: this.player.gearLabel,
-                lap: this.lap,
-              });
+              // Wrecked locals stay silent on the wire — peers freeze from the
+              // wrecked event / WS snapshot; DC would only help a forged chase.
               if (!this.onlineWrecked) {
+                this.net.maybeSendPose(dt, {
+                  x: this.player.state.position.x,
+                  z: this.player.state.position.z,
+                  h: this.player.state.heading,
+                  s: this.player.state.speed,
+                  g: this.player.gearLabel,
+                  lap: this.lap,
+                });
                 this.resolveRemoteCollisions();
                 this.tickWreckContact(dt);
               }
