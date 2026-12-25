@@ -17,6 +17,7 @@
     "start:local": "npm run dev:online",
     "test:full": "node scripts/full-suite.mjs",
     "test:lobby-invite-auth": "node scripts/verify-lobby-invite-auth.mjs",
+    "test:wrecked-direct-pose-freeze": "node scripts/verify-wrecked-direct-pose-freeze.mjs",
     "test:sticky-finish-field-reset": "node scripts/verify-sticky-finish-field-reset.mjs",
     "test:create-account-reentry": "node scripts/verify-create-account-reentry.mjs",
     "test:host-leave-late-pay": "node scripts/verify-host-leave-late-pay.mjs"
