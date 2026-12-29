@@ -630,8 +630,80 @@ function quoteState(status) {
 }
 
 /**
- * If the Lightning mint quote for this request is PAID, mint the tokens into
- * the pot wallet and return the net sats. Returns null while unpaid / in-flight.
+ * NUT-04 mint quotes become ISSUED once the mint has signed outputs. A lost
+ * mint HTTP response leaves the quote ISSUED with no proofs in memory — the
+ * old `state === "PAID"` gate then abandoned the Lightning sats forever
+ * (wallet is unseeded, so NUT-09 batchRestore cannot invent the blinds).
+ *
+ * Recovery: persist prepared OutputData before completeMint; on ISSUED (or a
+ * failed completeMint after prepare) rebuild proofs via the same blinds /
+ * NUT-09 restore.
+ */
+function quoteCanRedeem(state, hasPreparedOutputs) {
+  if (state === "PAID") return true;
+  if (state === "ISSUED" && hasPreparedOutputs) return true;
+  return false;
+}
+
+/** Wire-shape blinded messages for NUT-09 restore (amount as decimal string). */
+function restoreBlindedMessages(outputData) {
+  return outputData.map((od) => {
+    const bm = od.blindedMessage;
+    const amount =
+      bm?.amount != null && typeof bm.amount.toString === "function"
+        ? bm.amount.toString()
+        : String(bm?.amount ?? "");
+    return { amount, B_: String(bm.B_), id: String(bm.id) };
+  });
+}
+
+/** Rebuild proofs from persisted blinds via NUT-09 when the quote is already ISSUED. */
+async function proofsFromPreparedOutputs(wallet, preparedSerialized, OutputData) {
+  const outputData = preparedSerialized.map((s) => OutputData.deserialize(s));
+  const outputs = restoreBlindedMessages(outputData);
+  const restored = await wallet.mint.restore({ outputs });
+  if (!restored?.signatures?.length || !restored?.outputs?.length) return null;
+  const byB = new Map(outputData.map((od) => [String(od.blindedMessage.B_), od]));
+  const matchedOd = [];
+  const matchedSigs = [];
+  for (let i = 0; i < restored.outputs.length; i++) {
+    const od = byB.get(String(restored.outputs[i].B_));
+    if (!od || !restored.signatures[i]) continue;
+    matchedOd.push(od);
+    matchedSigs.push(restored.signatures[i]);
+  }
+  if (!matchedOd.length) return null;
+  return wallet.createMeltChangeProofs(matchedOd, matchedSigs);
+}
+
+async function mintWithPreparedOrRestore(wallet, q, status, OutputData) {
+  const outputData = q.preparedOutputs.map((s) => OutputData.deserialize(s));
+  // Keep real blindedMessage objects (Amount instances) for completeMint.
+  const preview = {
+    method: q.preparedMethod || "bolt11",
+    payload: {
+      quote: q.quoteId,
+      outputs: outputData.map((o) => o.blindedMessage),
+    },
+    outputData,
+    keysetId: q.preparedKeysetId,
+    quote: status,
+  };
+  try {
+    return await wallet.completeMint(preview);
+  } catch (err) {
+    const restored = await proofsFromPreparedOutputs(wallet, q.preparedOutputs, OutputData).catch(
+      () => null,
+    );
+    if (restored?.length) return restored;
+    throw err;
+  }
+}
+
+/**
+ * If the Lightning mint quote for this request is PAID (or ISSUED with blinds
+ * we prepared earlier), mint the tokens into the pot wallet and return the net
+ * sats. Returns null while unpaid / in-flight / unrecoverably ISSUED.
  */
 async function cashuSettleIfPaid(paymentHash) {
   const q = mintQuotes.get(paymentHash);
@@ -640,17 +712,57 @@ async function cashuSettleIfPaid(paymentHash) {
   if (q.minting) return null;
   q.minting = true;
   try {
+    const { OutputData } = await import("@cashu/cashu-ts");
     const wallet = await getWallet();
     const status = await wallet.checkMintQuoteBolt11(q.quoteId);
     const state = quoteState(status);
-    if (state !== "PAID") {
+    const hasPrepared = Array.isArray(q.preparedOutputs) && q.preparedOutputs.length > 0;
+    if (!quoteCanRedeem(state, hasPrepared)) {
+      if (state === "ISSUED" && !hasPrepared) {
+        console.warn(
+          `[cashu] mint quote ${String(q.quoteId).slice(0, 12)}… is ISSUED without prepared blinds — Lightning buy-in unrecoverable`,
+        );
+        appendActivity({
+          type: "payment",
+          kind: "invoice-failed",
+          detail: `Lightning mint quote ISSUED without prepared blinds (${String(paymentHash).slice(0, 12)}…)`,
+          level: "error",
+          ok: false,
+        });
+      }
       q.minting = false;
       return null;
     }
-    const proofs = await wallet.mintProofsBolt11(q.amountSats, status);
+
+    let proofs;
+    if (hasPrepared) {
+      proofs = await mintWithPreparedOrRestore(wallet, q, status, OutputData);
+    } else {
+      // First PAID attempt: persist blinds BEFORE the mint HTTP round-trip so a
+      // lost response (quote flips to ISSUED) can still be redeemed on retry.
+      const preview = await wallet.prepareMint("bolt11", q.amountSats, status);
+      q.preparedOutputs = preview.outputData.map((o) => OutputData.serialize(o));
+      q.preparedKeysetId = preview.keysetId;
+      q.preparedMethod = preview.method || "bolt11";
+      try {
+        proofs = await wallet.completeMint(preview);
+      } catch (err) {
+        const restored = await proofsFromPreparedOutputs(
+          wallet,
+          q.preparedOutputs,
+          OutputData,
+        ).catch(() => null);
+        if (!restored?.length) throw err;
+        proofs = restored;
+      }
+    }
+
     await persistPotProofs(proofs, paymentHash, q.potId);
     const netSats = proofsSum(proofs);
     q.settled = { netSats };
+    delete q.preparedOutputs;
+    delete q.preparedKeysetId;
+    delete q.preparedMethod;
     q.minting = false;
     console.log(`[cashu] Lightning buy-in minted — ${netSats} sats into pot`);
     return q.settled;
@@ -922,6 +1034,11 @@ export const payments = {
   /** Persist a debug line on one event pot (no-op in mock). */
   appendPotLog,
 };
+
+/** Test helper: redeemability gate for Lightning mint quote states. */
+export function __quoteCanRedeemForTests(state, hasPreparedOutputs) {
+  return quoteCanRedeem(state, hasPreparedOutputs);
+}
 
 /** Record fresh buy-in proofs into the pot wallet store (real mode). */
 export async function depositProofs(freshProofs, potId) {
