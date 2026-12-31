@@ -202,6 +202,11 @@ const SOLO_START_OFFSET = 0;
 /** Test Drive — alone at the end (rearmost) of the start line. */
 const PRACTICE_START_T = GRID[0]!.t;
 const PRACTICE_START_OFFSET = 0;
+/**
+ * Last Event Mode Cashu payout token. Claimed pots are not re-sent by the
+ * server — if the finish overlay is hidden before COPY, this is the backup.
+ */
+const EVENT_PAYOUT_STORAGE_KEY = "racer-last-event-payout-v1";
 
 export class Game {
   renderer: THREE.WebGLRenderer;
@@ -1002,8 +1007,10 @@ export class Game {
     document.getElementById("event-token-copy")!.onclick = () => {
       const input = document.getElementById("event-payout-token") as HTMLInputElement;
       const btn = document.getElementById("event-token-copy")!;
+      const token = String(input.value || "").trim();
+      this.persistEventPayoutToken(token);
       void navigator.clipboard
-        .writeText(input.value)
+        .writeText(token)
         .then(() => {
           btn.textContent = "COPIED ✓";
           setTimeout(() => (btn.textContent = "COPY TOKEN"), 1500);
@@ -1330,6 +1337,9 @@ export class Game {
    * auto-attempt join after Nostr identity is ready.
    */
   joinFromInvite(opts: { room: string; password?: string; eventMode?: boolean }): void {
+    // JOIN is a user gesture — clipboard usually works. Secure any Event payout
+    // still sitting only on #finish before we tear down that socket / race.
+    this.preserveDisplayedEventPayout({ announce: true });
     void this.unlockAndMaybeMenuMusic()
       .then(() => ensureNostrLogin("Sign in with Nostr to join the race room"))
       .then(async (session) => {
@@ -1828,6 +1838,48 @@ export class Game {
     return this.running && !this.finished;
   }
 
+  /** Cashu token currently shown on the Event finish checkout (if any). */
+  private displayedEventPayoutToken(): string {
+    const out = document.getElementById("event-payout-token") as HTMLInputElement | null;
+    return String(out?.value || "").trim();
+  }
+
+  /** Write a claimed payout to localStorage (server will not resend it). */
+  private persistEventPayoutToken(token: string): void {
+    const cleaned = String(token || "").trim();
+    if (!cleaned) return;
+    try {
+      localStorage.setItem(
+        EVENT_PAYOUT_STORAGE_KEY,
+        JSON.stringify({ token: cleaned, at: Date.now() }),
+      );
+    } catch {
+      /* private mode / quota */
+    }
+  }
+
+  /**
+   * Claimed Event payouts live only in the finish DOM until COPY. Lobby-invite
+   * JOIN leaves #finish visible, then the next host startRace hides it — without
+   * this, the bearer token is gone and claimPot returns "already claimed".
+   */
+  private preserveDisplayedEventPayout(opts: { announce?: boolean } = {}): boolean {
+    const token = this.displayedEventPayoutToken();
+    if (!token) return false;
+    this.persistEventPayoutToken(token);
+    if (opts.announce) {
+      void navigator.clipboard?.writeText(token).then(
+        () => this.showToast("Payout token copied — paste into cashu.me"),
+        () => this.showToast("Payout token saved — copy it from the finish screen if still open"),
+      );
+    } else {
+      void navigator.clipboard?.writeText(token).catch(() => {
+        /* no user gesture (e.g. startRace) — localStorage backup remains */
+      });
+    }
+    return true;
+  }
+
   private renderLobby() {
     const trackName = getTrackDef(this.net.trackId || this.mpCreateTrackId).name;
     const vehicle = this.net.kind === "bike" ? "BIKES" : "CARS";
@@ -2017,6 +2069,8 @@ export class Game {
 
   /** Winner's checkout: pot breakdown, tip slider (default 2%), Cashu token claim. */
   private setupEventCheckout(event: EventRoomInfo) {
+    // Re-painting checkout clears the input — keep any prior claimed token.
+    this.preserveDisplayedEventPayout();
     const isBattle = event.mode === "battle";
     const myId = this.net.id;
     const claimable = isBattle
@@ -2122,6 +2176,7 @@ export class Game {
     status.textContent = "Sending your sats…";
     if (claim) claim.disabled = true;
     // Clear any previous payout token/QR while the new claim is in flight.
+    this.preserveDisplayedEventPayout();
     const out = document.getElementById("event-payout-token") as HTMLInputElement | null;
     if (out) out.value = "";
     document.getElementById("event-token-box")?.classList.add("hidden");
@@ -2158,6 +2213,9 @@ export class Game {
       if (claim) claim.disabled = true;
       const out = document.getElementById("event-payout-token") as HTMLInputElement | null;
       if (out) out.value = token;
+      // Persist as soon as the server hands us the bearer token — before any
+      // invite JOIN / startRace can hide #finish.
+      this.persistEventPayoutToken(token);
       if (token) {
         document.getElementById("event-token-box")?.classList.remove("hidden");
         void this.renderPayoutTokenQr(token);
@@ -2484,6 +2542,10 @@ export class Game {
   }
 
   private goHome() {
+    // HOME hides #finish — capture any unpaid-copy Event token first.
+    this.preserveDisplayedEventPayout({
+      announce: !this.el.finish.classList.contains("hidden"),
+    });
     this.running = false;
     this.finished = false;
     this.paused = false;
@@ -3991,6 +4053,10 @@ export class Game {
     this.el.mapSelect.classList.add("hidden");
     this.el.multiplayer.classList.add("hidden");
     this.el.garage.classList.add("hidden");
+    // Invite JOIN after an Event claim leaves #finish up with the only copy of
+    // the Cashu token; hiding it here without a backup strands the payout.
+    // Silent: joinFromInvite already toasts under a user gesture when possible.
+    this.preserveDisplayedEventPayout();
     this.el.finish.classList.add("hidden");
     this.el.pause.classList.add("hidden");
     this.el.leaderboard.classList.add("hidden");
